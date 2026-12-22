@@ -1,0 +1,12 @@
+# C++ build artifacts (dinput8\)
+dinput8/out/
+*.obj
+*.lib
+*.exp
+*.dll
+*.pdb
+*.ilk
+
+# Python
+__pycache__/
+*.pyc
