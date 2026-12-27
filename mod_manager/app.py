@@ -477,7 +477,7 @@ class ModManagerApp:
                   f"disable the pack to revert.")
         messagebox.showinfo(
             "Restore Vanilla",
-            "The dinput8 proxy never overwrites game files.\n"
+            "The xinput proxy never overwrites game files.\n"
             "Disable this pack to revert to the vanilla character.")
     # ------------------------------------------------------------- toggles
     def _on_toggle(self, pack: PackInfo, sw: ctk.CTkSwitch):

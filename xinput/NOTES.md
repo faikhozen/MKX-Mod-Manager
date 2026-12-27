@@ -1,10 +1,10 @@
-# mk10_swap - dinput8.dll hot-swap proxy (MK10 character mod switching)
+# mk10_swap - xinput9_1_0.dll hot-swap proxy (MK10 character mod switching)
 
 Goal: run MK10 with multiple character mods available and switch them at runtime
 via a hotkey, without overwriting any original game files.
 
 ## Design (implemented in `dinput8_proxy.cpp`, built with MSVC x64)
-- Drop-in `dinput8.dll` proxy in `Binaries\Retail\` (loads real `System32\dinput8.dll`).
+- Drop-in `xinput9_1_0.dll` proxy in `Binaries\Retail\` (loads real `System32\xinput9_1_0.dll`; renamed from `dinput8.dll` host on 2026-12-27 — game imports both, xinput needs only 3 pass-through exports).
 - Config: `<root>\_mods\swap.ini`. Layout: `<root>\_mods\<pack>\Asset\<FILE>.xxx`.
 - MinHook inline-hooks kernel32 `CreateFileW` **and** `CreateFileA` process-wide.
   Any read-open of `<FILE>.xxx` whose (case-insensitive) filename is in the redirect map
@@ -134,3 +134,22 @@ WaitForRender=1, PresentSettleMs=1500, `[Pack_MK9Mileena] Enabled=1`.
 - **Block conflicting enable (2026-12-22)**: checking a pack that clashes with an already-enabled pack is now BLOCKED — `CheckPackConflicts()` runs on toggle-on; if it clashes, the checkbox is reverted (`pk.enabled=false`), no rebuild is triggered, and the message is stored in a persistent `g_rejected` list (deduped) shown in the hit box. `g_rejected` clears on the next genuine toggle. Rebuilt + redeployed.
 - **First-wins + session persistence (2026-12-22)**: split pack state into *intent* (`enabled`, persisted) vs *effective* (`enabled && !blocked`). New `Pack::blocked` flag + `ResolveConflicts()`: at startup (and after every toggle / "Rebuild map") packs are walked alphabetically and only the FIRST of each clashing group stays active — later ones are flagged `blocked` (drawn unchecked) with a red CONFLICT note. `BuildRedirectMap`/`CheckPackConflicts` now skip `blocked` packs. Session setup persists via `_mods\packstate.ini` (`LoadPackState`/`SavePackState`, written on every toggle; takes priority over `swap.ini` `[Pack_X] Enabled`). Checkbox binds to a temp `eff` so blocked packs render unchecked. Rebuilt via `build.bat` + redeployed to `Binaries\Retail\dinput8.dll` (952832 bytes).
 - **Blocked pack stays unchecked (2026-12-22)**: `ResolveConflicts()` now also clears `enabled=false` on a blocked pack (not just `blocked=true`), so disabling the winner no longer auto-checks the loser — the user re-enables it manually. Rebuilt + redeployed (952832 bytes).
+- **Host renamed to xinput9_1_0.dll (2026-12-27)**: proxy now hosts on `xinput9_1_0.dll` instead of `dinput8.dll` (game imports both; xinput has only 3 exports — `XInputGetState`/`XInputGetCapabilities`/`XInputSetState` — all pure pass-through to real `System32\xinput9_1_0.dll`, so controller input is untouched; app-dir shadowing only affects that exact name, `xinput1_3/1_4` unaffected). Changes: `dinput8_proxy.cpp` (forwarders + DllMain load target + log line), `build.bat` (`/Fe out\xinput9_1_0.dll` + 3 `/EXPORT:` entries). Rebuilt (953344 bytes), deployed to `Binaries\Retail\xinput9_1_0.dll`; old `dinput8.dll` renamed to `dinput8.dll.bak` there. Verified exports via dumpbin (3 names). No `xinput*.dll` existed in the game folder beforehand.
+
+## F9 crash with MKXHook loaded — root cause + coexistence fix (2026-12-27 09:32 build)
+**Symptom**: with MKXHook installed, pressing F9 crashes the game ~2 frames after the overlay shows. Without MKXHook, F9 works perfectly.
+
+**Evidence** (swap.log + binary inspection):
+- `dinput8.dll` (236 KB, 2021) = **ultimate-asi-loader** (loads `MKXHook.asi`, forwards DirectInput exports). `MKXHook.asi` (538 KB, ermaccer's MKXHook) hooks **`D3D11CreateDeviceAndSwapChain`** and runs its **own ImGui+DX11 menu** (F1, console, 60fps patch). MKXHook files were copied to Retail at 09:20:29 — the 09:15 session (no MKXHook) worked (RTV 1600x900, 2160 frames); the 09:20 session (MKXHook present) crashed (RTV **100x100**, log ends after draw#2).
+- **Timeline proof**: working session captured the swapchain **11 s** after device creation (the game's real 1600x900 one); crash session captured one only **0.9 s** after device = **MKXHook's ~100x100 probe swapchain**. We hooked Present on the probe and built an RTV from its foreign buffer.
+- **ImGui context steal**: our `ImGui::CreateContext()` makes OUR context the process-wide current one (GImGui). MKXHook's ImGui calls then run against our context with its backend data → crash. The draw log's `disp=1600x900` (vs our 100x100 RTV) showed MKXHook's context IO being read — concurrent context contention.
+
+**Fixes in `dinput8_proxy.cpp`** (rebuilt 957440 bytes, deployed):
+1. `HookSwapChainPresent`: sanity-check `GetDesc().BufferDesc` — reject swapchains < 320x180 (MKXHook's probe), log the size, keep waiting for the game's real swapchain via slot 10.
+2. `EnsureRTV`: never build an RTV from a buffer < 320x180 (logged once); overlay stays hidden until a sane back-buffer appears.
+3. `EnsureImGui`: save any pre-existing (foreign) ImGui context before `CreateContext()`; `hooked_Present` restores it after every frame (`SetCurrentContext(g_foreignCtx)`) so MKXHook keeps seeing its own context. `ShutdownOverlay` makes our context current before backend shutdown.
+4. `SafeDrawUI`/`HandleDrawUIException`: SEH `__try/__except` wrapper (DrawUI marked `__declspec(noinline)`) — an AV inside ImGui/D3D11 disables the overlay + logs the exception code instead of killing the game.
+5. `hooked_Present`: `GetDeviceRemovedReason()` check before drawing — hide overlay if the device is gone.
+6. Removed the dead `CreateSwapChainForHwnd` detour (its MSVC member-pointer "slot" math was garbage — always skipped; this game uses `CreateSwapChain` slot 10).
+
+**Test**: launch MK10 with MKXHook + proxy, press F9. Expected log: `swapchain 100x100 too small - skipped (foreign probe?)` (MKXHook's probe), then `swapchain captured 1600x900` + `Present hook installed @ slot 8` (~11 s in), `foreign ImGui context detected (MKXHook?)`, `RTV created 1600x900`, `overlay shown`, `draw#1..` — no crash. If an exception still occurs: `DrawUI exception 0x...` in the log identifies the faulting path without killing the game. MKXHook's own F1 menu should also keep working (context restored each frame).

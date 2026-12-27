@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-REM Build the MK10 dinput8.dll proxy (x64). Run from this folder.
+REM Build the MK10 xinput9_1_0.dll proxy (x64). Run from this folder.
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 ( echo vcvars64 failed & exit /b 1 )
 
@@ -8,10 +8,10 @@ set SRC=dinput8_proxy.cpp thirdparty\imgui\imgui.cpp thirdparty\imgui\imgui_demo
 set OUTDIR=out
 if not exist %OUTDIR% mkdir %OUTDIR%
 
-echo === Building x64 dinput8.dll ===
+echo === Building x64 xinput9_1_0.dll ===
 cl /nologo /std:c++17 /EHsc /LD /O2 /MT /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN ^
    /I thirdparty\imgui /I thirdparty\minhook\include ^
-   /Fe%OUTDIR%\dinput8.dll %SRC% ^
-   /link /DLL /EXPORT:DirectInput8Create user32.lib d3d11.lib dxgi.lib d3dcompiler.lib ole32.lib
+   /Fe%OUTDIR%\xinput9_1_0.dll %SRC% ^
+   /link /DLL /EXPORT:XInputGetState /EXPORT:XInputGetCapabilities /EXPORT:XInputSetState user32.lib d3d11.lib dxgi.lib d3dcompiler.lib ole32.lib
 if errorlevel 1 ( echo BUILD FAILED & exit /b 1 )
-echo === OK: %OUTDIR%\dinput8.dll ===
+echo === OK: %OUTDIR%\xinput9_1_0.dll ===

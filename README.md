@@ -9,7 +9,7 @@ MKX stores character assets as `.xxx` packages in the game's `Asset\` folder. Th
 **modded** versions of those packages on the fly, per character:
 
 - **Hot-swap packs at runtime.** Modded `.xxx` files live in `<game root>\_mods\<pack>\Asset\`.
-  A drop-in `dinput8.dll` proxy redirects the game's file reads to the enabled pack(s). Vanilla
+  A drop-in `xinput9_1_0.dll` proxy redirects the game's file reads to the enabled pack(s). Vanilla
   files are never overwritten.
 - **In-game overlay (F9).** Press **F9** to open an ImGui overlay over the game. Toggle packs
   on/off, rebuild the redirect map, and adjust opacity — no alt-tab, no restart.
@@ -21,20 +21,20 @@ Two components share one config (`_mods\swap.ini`):
 
 | Component | Path | What it is |
 |---|---|---|
-| **In-game overlay** | `dinput8\` | Drop-in `dinput8.dll` proxy (C++/MSVC) with an ImGui + DX11 overlay. |
+| **In-game overlay** | `xinput\` | Drop-in `xinput9_1_0.dll` proxy (C++/MSVC) with an ImGui + DX11 overlay. |
 | **Desktop GUI** | `mod_manager\` | Standalone Python (customtkinter) pack manager. |
 
 ## Installation
 
-### In-game overlay (`dinput8\`)
+### In-game overlay (`xinput\`)
 
-**Option A — prebuilt (easiest):** grab `dinput8.dll` from the
+**Option A — prebuilt (easiest):** grab `xinput9_1_0.dll` from the
 [GitHub Releases](https://github.com/faikhozen/MKX-Mod-Manager/releases) page, then go to step 2.
 
 **Option B — build from source:** requires **Visual Studio 2022 Build Tools** (MSVC x64).
-Run `dinput8\build.bat` → produces `out\dinput8.dll`.
+Run `xinput\build.bat` → produces `out\xinput9_1_0.dll`.
 
-1. Copy `dinput8.dll` (from the release, or from `out\`) to `<game root>\Binaries\Retail\dinput8.dll`.
+1. Copy `xinput9_1_0.dll` (from the release, or from `out\`) to `<game root>\Binaries\Retail\xinput9_1_0.dll`.
 2. Create `<game root>\_mods\<pack>\Asset\` and drop your modded `.xxx` files in.
 
 ### Desktop GUI (`mod_manager\`)
@@ -73,8 +73,8 @@ python mod_manager\app.py
 
 ## Third-party
 
-- [Dear ImGui](https://github.com/ocornut/imgui) — MIT (see `dinput8\thirdparty\imgui\LICENSE.txt`)
-- [MinHook](https://github.com/Terrie90/MinHook) — see `dinput8\thirdparty\minhook\LICENSE.txt`
+- [Dear ImGui](https://github.com/ocornut/imgui) — MIT (see `xinput\thirdparty\imgui\LICENSE.txt`)
+- [MinHook](https://github.com/Terrie90/MinHook) — see `xinput\thirdparty\minhook\LICENSE.txt`
 
 Only the ImGui core + the Win32/DX11 backends and the MinHook `include`/`src` trees are vendored.
 

@@ -1,6 +1,8 @@
 ﻿// dinput8_proxy.cpp - MK10 asset redirect proxy (x64)
 //
-// Exports DirectInput8Create, forwarded to the real System32\dinput8.dll.
+// Host DLL: xinput9_1_0.dll (game imports it; only 3 exports, all pure
+// pass-through to the real System32\xinput9_1_0.dll — controller input is
+// untouched). Renamed from the original dinput8.dll host to avoid clashes.
 // Hooks CreateFileW + CreateFileA process-wide via MinHook inline hooks on
 // kernel32. When redirect is active, opens of <pack>\X.xxx are redirected to
 // _mods\<pack>\Asset\X.xxx. Vanilla files in Asset\ are NEVER overwritten.
@@ -46,12 +48,16 @@
 // "credit" widget cannot appear there. The title is the one always-visible spot.
 #define MOD_TITLE "MKX Mod Manager  v0.67  by Fai Khozen"
 
-// ---------------------------------------------------------------- real dinput8
-typedef HRESULT (CALLBACK *PFN_DirectInput8Create)(
-    HINSTANCE hinst, DWORD dwVersion, REFIID riidltf,
-    LPVOID* ppvOut, IUnknown* punkOuter);
-static HMODULE               g_real    = NULL;
-static PFN_DirectInput8Create g_realDIC = NULL;
+// ---------------------------------------------------------------- real xinput9_1_0
+// Host exports are pure forwarders (pointers passed through opaquely; x64 has
+// one calling convention, so no XInput structs needed here).
+typedef DWORD (*PFN_XInputGetState)(DWORD, void*);
+typedef DWORD (*PFN_XInputGetCapabilities)(DWORD, DWORD, void*);
+typedef DWORD (*PFN_XInputSetState)(DWORD, void*);
+static HMODULE                   g_real    = NULL;
+static PFN_XInputGetState        g_realXGS = NULL;
+static PFN_XInputGetCapabilities g_realXGC = NULL;
+static PFN_XInputSetState        g_realXS  = NULL;
 
 // ---------------------------------------------------------------- paths / cfg
 static std::wstring g_root, g_asset, g_mods, g_logPath;
@@ -239,7 +245,7 @@ static void SavePackState() {
     std::wstring path = g_mods + L"\\packstate.ini";
     FILE* f = _wfopen(path.c_str(), L"w, ccs=UTF-8");
     if (!f) { Log(L"WARNING: cannot write packstate.ini"); return; }
-    fwprintf(f, L"; pack enabled-state, auto-written by dinput8 proxy on toggle\n");
+    fwprintf(f, L"; pack enabled-state, auto-written by swap proxy on toggle\n");
     for (auto& pk : g_packs)
         fwprintf(f, L"[Pack_%s]\nEnabled=%d\n\n", pk.name.c_str(), pk.enabled ? 1 : 0);
     fclose(f);
@@ -546,6 +552,16 @@ static bool g_imguiInited = false;
 static volatile LONG g_uiVisible = 0;     // menu shown?
 static bool          g_menuOpen  = true;  // p_open for Begin(): native title-bar X
 static volatile LONG g_drawFrame = 0;
+// Coexistence with other D3D11 hooks (MKXHook / ermaccer's ASI, loaded via the
+// ultimate-asi-loader dinput8.dll). MKXHook runs its own ImGui menu on the game
+// device and creates a small probe swapchain (~100x100) before the game's real
+// one. Two conflicts are handled here: (a) we must not capture/hook the probe
+// swapchain, (b) our ImGui::CreateContext() steals the process-wide current
+// context (GImGui) from MKXHook - the foreign context is saved and restored
+// around every frame so MKXHook's ImGui calls keep seeing their own context.
+static ImGuiContext* g_ourCtx       = NULL;  // our ImGui context (created in EnsureImGui)
+static ImGuiContext* g_foreignCtx   = NULL;  // pre-existing context (e.g. MKXHook's), restored after each frame
+static bool          g_badBufLogged = false; // tiny back-buffer rejection logged once
 
 // Captured game D3D11 state (set once, read in the Present hook).
 static ID3D11Device*           g_device  = NULL;
@@ -556,12 +572,19 @@ static UINT                    g_rtvW = 0, g_rtvH = 0;
 static DXGI_FORMAT             g_fmt = DXGI_FORMAT_UNKNOWN;
 static std::mutex              g_d3dMutex;          // guards the above
 static bool                    g_factoryHooked = false; // IDXGIFactory::CreateSwapChain vtable hooked
-static bool                    g_forHwndHooked = false; // IDXGIFactory2::CreateSwapChainForHwnd hooked
 
 // ---- ImGui context / backend (created lazily on the game's device) ----
 static bool EnsureImGui() {
     if (g_imguiInited) return true;
-    ImGui::CreateContext();
+    // Another hook (MKXHook) may already own the current ImGui context. Save it
+    // and restore it after our frame: CreateContext() makes OUR context the
+    // process-wide current one, and MKXHook's ImGui calls would then run against
+    // our context with its backend data -> crash. (See coexistence note above.)
+    g_foreignCtx = ImGui::GetCurrentContext();
+    if (g_foreignCtx)
+        Log(L"foreign ImGui context detected (MKXHook?) - restoring after each frame");
+    g_ourCtx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(g_ourCtx);
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = NULL; io.LogFilename = NULL;
     ImGui::StyleColorsDark();
@@ -582,6 +605,19 @@ static bool EnsureRTV() {
     HRESULT hr = g_swap->GetBuffer(0, IID_PPV_ARGS(&back));
     if (FAILED(hr) || !back) { if (back) back->Release(); return false; }
     D3D11_TEXTURE2D_DESC td; back->GetDesc(&td);
+    // Reject absurdly small buffers: a foreign hook's probe swapchain (MKXHook
+    // creates ~100x100) must never get an RTV - drawing into a buffer another
+    // hook owns conflicts and crashes the game. Wait for a sane back-buffer.
+    if (td.Width < 320 || td.Height < 180) {
+        if (!g_badBufLogged) {
+            g_badBufLogged = true;
+            Log(L"back-buffer " + std::to_wstring(td.Width) + L"x" + std::to_wstring(td.Height)
+                + L" too small - RTV skipped (foreign swapchain?)");
+        }
+        back->Release();
+        return false;
+    }
+    g_badBufLogged = false;
     if (g_rtv && (td.Width != g_rtvW || td.Height != g_rtvH || td.Format != g_fmt)) {
         g_rtv->Release(); g_rtv = NULL;
     }
@@ -599,17 +635,24 @@ static bool EnsureRTV() {
 static void ShutdownOverlay() {
     std::lock_guard<std::mutex> lk(g_d3dMutex);
     if (g_imguiInited) {
+        // Backend shutdown operates on the CURRENT context - make ours current
+        // first (a foreign context may have been left current by an early exit).
+        if (g_ourCtx) ImGui::SetCurrentContext(g_ourCtx);
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         g_imguiInited = false;
+        g_ourCtx = NULL; g_foreignCtx = NULL;
     }
     if (g_rtv)    { g_rtv->Release();    g_rtv = NULL; }
     g_device = NULL; g_context = NULL; g_swap = NULL;
     g_rtvW = g_rtvH = 0; g_fmt = DXGI_FORMAT_UNKNOWN;
 }
 
-static void DrawUI() {
+// noinline: DrawUI has C++ objects requiring unwinding; it must stay a separate
+// function so the __try wrapper (SafeDrawUI) compiles (C2712) and an exception
+// inside ImGui/D3D11 is caught instead of tearing down the game.
+static void __declspec(noinline) DrawUI() {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     // A Present-only overlay has no window-message hook, so the Win32 backend
@@ -751,6 +794,21 @@ static void DrawUI() {
     }
 }
 
+// SEH wrapper around DrawUI: an access violation inside ImGui/D3D11 (e.g. a
+// residual conflict with MKXHook's device/context state) disables the overlay
+// and logs the exception code instead of hard-crashing the game. The handler
+// lives in its own function so SafeDrawUI itself needs no object unwinding.
+static void HandleDrawUIException(DWORD code) {
+    wchar_t buf[16];
+    swprintf_s(buf, L"0x%08X", (unsigned)code);
+    Log(L"DrawUI exception " + std::wstring(buf) + L" - overlay disabled");
+    InterlockedExchange(&g_uiVisible, 0);
+}
+static void SafeDrawUI() {
+    __try { DrawUI(); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { HandleDrawUIException(GetExceptionCode()); }
+}
+
 // ---- Present detour ----
 typedef HRESULT (STDAPICALLTYPE *PFN_Present)(IDXGISwapChain*, UINT, UINT);
 static PFN_Present g_origPresent = NULL;
@@ -776,10 +834,20 @@ static HRESULT STDAPICALLTYPE hooked_Present(IDXGISwapChain* pSwapChain, UINT Sy
 
     if (g_uiVisible) {
         std::lock_guard<std::mutex> lk(g_d3dMutex);
-        if (EnsureImGui() && EnsureRTV()) {
-            ImGuiIO& io = ImGui::GetIO();
-            io.DisplaySize = ImVec2((float)g_rtvW, (float)g_rtvH);
-            DrawUI();
+        if (!g_device || FAILED(g_device->GetDeviceRemovedReason())) {
+            // Device gone (removed/lost): hide the overlay instead of drawing
+            // into a dead device (that would crash).
+            InterlockedExchange(&g_uiVisible, 0);
+            Log(L"device gone/removed - overlay hidden");
+        } else if (EnsureImGui()) {
+            if (EnsureRTV()) {
+                ImGuiIO& io = ImGui::GetIO();
+                io.DisplaySize = ImVec2((float)g_rtvW, (float)g_rtvH);
+                SafeDrawUI();
+            }
+            // Give any foreign ImGui context (MKXHook's) back before returning:
+            // our CreateContext() stole the process-wide current context.
+            if (g_foreignCtx) ImGui::SetCurrentContext(g_foreignCtx);
         }
     }
     return g_origPresent(pSwapChain, SyncInterval, Flags);
@@ -788,9 +856,25 @@ static HRESULT STDAPICALLTYPE hooked_Present(IDXGISwapChain* pSwapChain, UINT Sy
 // ---- Capture the swapchain + detour its Present (shared by both creation paths) ----
 static void HookSwapChainPresent(IDXGISwapChain* sc) {
     if (!sc || g_swap) return;
+    // Sanity-check the swapchain before capturing/hooking it. MKXHook creates a
+    // small probe swapchain (~100x100) BEFORE the game's real one; capturing it
+    // would hook the wrong Present and draw into a foreign buffer (crash). Skip
+    // tiny swapchains and keep waiting - the game's real swapchain arrives via
+    // the same CreateSwapChain slot seconds later (11 s in the working session).
+    DXGI_SWAP_CHAIN_DESC sd;
+    if (SUCCEEDED(sc->GetDesc(&sd))) {
+        if (sd.BufferDesc.Width < 320 || sd.BufferDesc.Height < 180) {
+            Log(L"swapchain " + std::to_wstring(sd.BufferDesc.Width) + L"x"
+                + std::to_wstring(sd.BufferDesc.Height) + L" too small - skipped (foreign probe?)");
+            return;
+        }
+        Log(L"swapchain captured " + std::to_wstring(sd.BufferDesc.Width) + L"x"
+            + std::to_wstring(sd.BufferDesc.Height));
+    } else {
+        Log(L"swapchain captured (desc unavailable)");
+    }
     g_swap = sc;
     g_swap->AddRef();
-    Log(L"swapchain captured");
     // Present vtable slot 8: IUnknown 0-2, IDXGIObject 3-6, GetDevice 7, Present 8.
     void** vtbl = *(void***)g_swap;
     PFN_Present* slot = (PFN_Present*)&vtbl[8];
@@ -813,26 +897,11 @@ static HRESULT STDAPICALLTYPE hooked_CreateSwapChain(IDXGIFactory* pFactory, IUn
     return hr;
 }
 
-// ---- IDXGIFactory2::CreateSwapChainForHwnd detour (borderless/windowed path) ----
-typedef HRESULT (STDAPICALLTYPE *PFN_CreateSwapChainForHwnd)(
-    IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
-    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-static PFN_CreateSwapChainForHwnd g_origCreateSwapChainForHwnd = NULL;
-
-static HRESULT STDAPICALLTYPE hooked_CreateSwapChainForHwnd(
-        IDXGIFactory2* pFactory, IUnknown* pDevice, HWND hWnd,
-        const DXGI_SWAP_CHAIN_DESC1* pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFsDesc,
-        IDXGIOutput* pRestrict, IDXGISwapChain1** ppSwapChain) {
-    HRESULT hr = g_origCreateSwapChainForHwnd(pFactory, pDevice, hWnd, pDesc, pFsDesc, pRestrict, ppSwapChain);
-    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
-        IDXGISwapChain* sc = NULL;
-        if (SUCCEEDED((*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
-            HookSwapChainPresent(sc);
-            sc->Release();
-        }
-    }
-    return hr;
-}
+// NOTE: the IDXGIFactory2::CreateSwapChainForHwnd detour was REMOVED. Its
+// vtable-slot computation was broken (MSVC single-inheritance member pointers
+// hold a function pointer, not a this-offset, so the "slot" was garbage and the
+// hook was always skipped). This game creates its swapchain via
+// IDXGIFactory::CreateSwapChain (slot 10), which is hooked above.
 
 // ---- D3D11CreateDevice detour: capture device + context, walk to factory ----
 typedef HRESULT (STDAPICALLTYPE *PFN_D3D11CreateDevice)(
@@ -867,8 +936,9 @@ static IDXGIFactory* GetFactoryFromDevice(ID3D11Device* device) {
     return factory;
 }
 
-// Install the swapchain-creation hooks on a DXGI factory: IDXGIFactory::CreateSwapChain
-// (vtable slot 10) and IDXGIFactory2::CreateSwapChainForHwnd (borderless path).
+// Install the swapchain-creation hook on a DXGI factory: IDXGIFactory::
+// CreateSwapChain (vtable slot 10). The CreateSwapChainForHwnd path was removed
+// (broken slot computation; this game uses CreateSwapChain - see note above).
 static void InstallFactoryHooks(IDXGIFactory* pFactory) {
     void** fvtbl = *(void***)pFactory;
     PFN_CreateSwapChain* cslot = (PFN_CreateSwapChain*)&fvtbl[10];
@@ -878,28 +948,6 @@ static void InstallFactoryHooks(IDXGIFactory* pFactory) {
         Log(L"factory CreateSwapChain hook installed @ slot 10");
     } else {
         Log(L"factory CreateSwapChain hook failed (" + std::to_wstring((int)st) + L")");
-    }
-    if (!g_forHwndHooked) {
-        IDXGIFactory2* pF2 = NULL;
-        if (SUCCEEDED(pFactory->QueryInterface(IID_PPV_ARGS(&pF2))) && pF2) {
-            // Compute the vtable slot from the member-pointer offset (MSVC single-inheritance).
-            HRESULT (IDXGIFactory2::*pm)(IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) = &IDXGIFactory2::CreateSwapChainForHwnd;
-            int slot = (int)(*reinterpret_cast<const ptrdiff_t*>(&pm) / sizeof(void*));
-            if (slot > 11 && slot < 64) {
-                void** f2vtbl = *(void***)pF2;
-                PFN_CreateSwapChainForHwnd* hslot = (PFN_CreateSwapChainForHwnd*)&f2vtbl[slot];
-                MH_STATUS st2 = MH_CreateHook((LPVOID)*hslot, (LPVOID)hooked_CreateSwapChainForHwnd, (LPVOID*)&g_origCreateSwapChainForHwnd);
-                if (st2 == MH_OK && MH_EnableHook((LPVOID)*hslot) == MH_OK) {
-                    g_forHwndHooked = true;
-                    Log(L"factory CreateSwapChainForHwnd hook installed @ slot " + std::to_wstring(slot));
-                } else {
-                    Log(L"factory CreateSwapChainForHwnd hook failed (" + std::to_wstring((int)st2) + L")");
-                }
-            } else {
-                Log(L"CreateSwapChainForHwnd slot looks wrong (" + std::to_wstring(slot) + L") - skipped");
-            }
-            pF2->Release();
-        }
     }
 }
 
@@ -966,7 +1014,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     g_asset = g_root + L"\\Asset";
     g_mods  = g_root + L"\\_mods";
     g_logPath = g_mods + L"\\swap.log";
-    Log(L"--- dinput8 proxy attached (pid " + std::to_wstring(GetCurrentProcessId()) + L") ---");
+    Log(L"--- xinput9_1_0 proxy attached (pid " + std::to_wstring(GetCurrentProcessId()) + L") ---");
     {
         wchar_t dllPath[MAX_PATH];
         GetModuleFileNameW((HMODULE)&InitThread, dllPath, MAX_PATH);
@@ -998,22 +1046,36 @@ BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(GetModuleHandle(NULL));
         wchar_t sysdir[MAX_PATH]; GetSystemDirectoryW(sysdir, MAX_PATH);
-        g_real = LoadLibraryW((std::wstring(sysdir) + L"\\dinput8.dll").c_str());
-        if (g_real)
-            g_realDIC = (PFN_DirectInput8Create)GetProcAddress(g_real, "DirectInput8Create");
+        g_real = LoadLibraryW((std::wstring(sysdir) + L"\\xinput9_1_0.dll").c_str());
+        if (g_real) {
+            g_realXGS = (PFN_XInputGetState)       GetProcAddress(g_real, "XInputGetState");
+            g_realXGC = (PFN_XInputGetCapabilities)GetProcAddress(g_real, "XInputGetCapabilities");
+            g_realXS  = (PFN_XInputSetState)       GetProcAddress(g_real, "XInputSetState");
+        }
         CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
     }
     return TRUE;
 }
 
-extern "C" __declspec(dllexport) HRESULT CALLBACK DirectInput8Create(
-    HINSTANCE hinst, DWORD dwVersion, REFIID riidltf,
-    LPVOID* ppvOut, IUnknown* punkOuter) {
-    if (!g_realDIC && g_real)
-        g_realDIC = (PFN_DirectInput8Create)GetProcAddress(g_real, "DirectInput8Create");
-    if (g_realDIC)
-        return g_realDIC(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-    return E_FAIL;
+// Host exports: pure pass-through to the real System32\xinput9_1_0.dll.
+// Lazy GetProcAddress fallback in case DllMain load raced.
+extern "C" __declspec(dllexport) DWORD XInputGetState(DWORD dwUserIndex, void* pState) {
+    if (!g_realXGS && g_real)
+        g_realXGS = (PFN_XInputGetState)GetProcAddress(g_real, "XInputGetState");
+    if (g_realXGS) return g_realXGS(dwUserIndex, pState);
+    return ERROR_DEVICE_NOT_CONNECTED;
+}
+extern "C" __declspec(dllexport) DWORD XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities) {
+    if (!g_realXGC && g_real)
+        g_realXGC = (PFN_XInputGetCapabilities)GetProcAddress(g_real, "XInputGetCapabilities");
+    if (g_realXGC) return g_realXGC(dwUserIndex, dwFlags, pCapabilities);
+    return ERROR_DEVICE_NOT_CONNECTED;
+}
+extern "C" __declspec(dllexport) DWORD XInputSetState(DWORD dwUserIndex, void* pVibration) {
+    if (!g_realXS && g_real)
+        g_realXS = (PFN_XInputSetState)GetProcAddress(g_real, "XInputSetState");
+    if (g_realXS) return g_realXS(dwUserIndex, pVibration);
+    return ERROR_DEVICE_NOT_CONNECTED;
 }
 
 
