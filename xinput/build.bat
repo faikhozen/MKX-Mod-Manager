@@ -8,10 +8,13 @@ set SRC=dinput8_proxy.cpp thirdparty\imgui\imgui.cpp thirdparty\imgui\imgui_demo
 set OUTDIR=out
 if not exist %OUTDIR% mkdir %OUTDIR%
 
+rc /nologo /fo "%OUTDIR%\plugin_version.res" plugin_version.rc
+if errorlevel 1 ( echo VERSION RESOURCE FAILED & exit /b 1 )
+
 echo === Building x64 xinput9_1_0.dll ===
 cl /nologo /std:c++17 /EHsc /LD /O2 /MT /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN ^
    /I thirdparty\imgui /I thirdparty\minhook\include ^
-   /Fe%OUTDIR%\xinput9_1_0.dll %SRC% ^
+   /Fe%OUTDIR%\xinput9_1_0.dll %SRC% "%OUTDIR%\plugin_version.res" ^
    /link /DLL /EXPORT:XInputGetState /EXPORT:XInputGetCapabilities /EXPORT:XInputSetState user32.lib d3d11.lib dxgi.lib d3dcompiler.lib ole32.lib
 if errorlevel 1 ( echo BUILD FAILED & exit /b 1 )
 echo === OK: %OUTDIR%\xinput9_1_0.dll ===

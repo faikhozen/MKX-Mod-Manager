@@ -26,6 +26,7 @@
 #include <map>
 #include <cwctype>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 
 #include <d3d11.h>
@@ -46,7 +47,8 @@
 // Author + version live in the window title string. ImGui renders widgets in
 // the content area only — it never draws into the title bar — so a TextDisabled
 // "credit" widget cannot appear there. The title is the one always-visible spot.
-#define MOD_TITLE "MKX Mod Manager  v0.67  by Fai Khozen"
+#include "plugin_version.h"
+#define MOD_TITLE "MKX Mod Manager  v" MKX_VERSION "  by " MKX_AUTHOR
 
 // ---------------------------------------------------------------- real xinput9_1_0
 // Host exports are pure forwarders (pointers passed through opaquely; x64 has
@@ -60,6 +62,7 @@ static PFN_XInputGetCapabilities g_realXGC = NULL;
 static PFN_XInputSetState        g_realXS  = NULL;
 
 // ---------------------------------------------------------------- paths / cfg
+static std::atomic<bool> dawnStageLoaded{false};
 static std::wstring g_root, g_asset, g_mods, g_logPath;
 static bool     g_enabled        = false;   // master enable
 static DWORD    g_startupDelayMs = 500;
@@ -421,6 +424,7 @@ static HANDLE CoreOpen(const std::wstring& widePath, LPCSTR ansiPath,
         InterlockedIncrement(&g_redirectCount);
         InterlockedIncrement(&g_assetOpens);
         if (g_mapCSReady) EnterCriticalSection(&g_mapCS);
+        if (key == L"bgnd_trainingroom_mapassets.xxx") dawnStageLoaded = target.find(L"Dawn_") != std::wstring::npos;
         g_hitCount[key]++;
         if (g_mapCSReady) LeaveCriticalSection(&g_mapCS);
         Log(L"REDIRECT" + std::wstring(useWide ? L"W" : L"A") + L" " + widePath
@@ -813,7 +817,9 @@ static void SafeDrawUI() {
 typedef HRESULT (STDAPICALLTYPE *PFN_Present)(IDXGISwapChain*, UINT, UINT);
 static PFN_Present g_origPresent = NULL;
 
+#include "dawn_render.h"
 static HRESULT STDAPICALLTYPE hooked_Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
+    Dawn::present();
     // First rendered frame = the game is past its startup integrity gate. Mark it
     // so WorkerThread activates the redirect only after the hash sweep has passed.
     if (!g_presentSeen) InterlockedExchange(&g_presentSeen, 1);
@@ -872,6 +878,17 @@ static void HookSwapChainPresent(IDXGISwapChain* sc) {
             + std::to_wstring(sd.BufferDesc.Height));
     } else {
         Log(L"swapchain captured (desc unavailable)");
+    }
+    // Use the device actually presenting the full-size game window.
+    Microsoft::WRL::ComPtr<ID3D11Device> renderDevice;
+    if(SUCCEEDED(sc->GetDevice(IID_PPV_ARGS(&renderDevice)))) {
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> renderContext;
+            renderDevice->GetImmediateContext(&renderContext);
+            if(renderContext.Get()!=g_context) Log(L"Dawn: using swapchain graphics context");
+            std::wstring motion = g_mods + L"\\Dawn_motion_test\\Dawn.motion";
+            if (GetFileAttributesW(motion.c_str()) == INVALID_FILE_ATTRIBUTES)
+                motion = g_mods + L"\\Dawn_Training_static\\Dawn.motion";
+            Dawn::init(renderContext.Get(), motion);
     }
     g_swap = sc;
     g_swap->AddRef();

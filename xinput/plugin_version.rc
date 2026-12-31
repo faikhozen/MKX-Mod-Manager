@@ -1,0 +1,36 @@
+#include <winver.h>
+#include "plugin_version.h"
+
+#ifndef MKX_EDITION
+#define MKX_EDITION "Standard"
+#define MKX_SUFFIX ""
+#define MKX_FLAGS 0
+#endif
+
+1 VERSIONINFO
+ FILEVERSION MKX_VERSION_NUM
+ PRODUCTVERSION MKX_VERSION_NUM
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS MKX_FLAGS
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", MKX_AUTHOR
+            VALUE "FileDescription", "MKX Mod Manager XInput Plugin (" MKX_EDITION ")"
+            VALUE "FileVersion", MKX_FILE_VERSION
+            VALUE "InternalName", "xinput9_1_0"
+            VALUE "OriginalFilename", "xinput9_1_0.dll"
+            VALUE "ProductName", "MKX Mod Manager"
+            VALUE "ProductVersion", MKX_VERSION MKX_SUFFIX
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
